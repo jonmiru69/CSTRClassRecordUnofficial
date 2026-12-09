@@ -45,11 +45,42 @@
     return value;
   }
 
+  function periodRank(label) {
+    if (/^(F|FINAL|FINAL GRADE)$/.test(label)) return 99;
+    const period = /^(?:(?:QUARTER|PERIOD|TERM|Q)\s*)?([1-4])(?:\.0+|ST|ND|RD|TH)?(?:\s+QUARTER)?$/.exec(label);
+    return period ? Number(period[1]) : 0;
+  }
+
+  function getLearners(rows, blocks, headerRow, text) {
+    const nameMerges = new Map(blocks.filter(block => block.col === 'A' && block.lastCol === 'A')
+      .map(block => [block.start, block.end]));
+    const learners = [];
+    let previousPeriod = 0;
+    for (const [number, row] of rows) {
+      if (number <= headerRow) continue;
+      const cells = children(row, 'c');
+      const name = text(cells.find(cell => cell.getAttribute('r') === 'A' + number)).trim();
+      const period = periodRank(normalize(text(cells.find(cell => cell.getAttribute('r') === 'B' + number))));
+      if (!period) continue;
+      let learner = learners.at(-1);
+      if (name && (!learner || number > learner.end &&
+          (name !== learner.name || period <= previousPeriod || nameMerges.has(number)))) {
+        learner = { start: number, end: nameMerges.get(number) || number, name };
+        learners.push(learner);
+      }
+      if (learner) {
+        learner.end = Math.max(learner.end, number);
+        previousPeriod = period;
+      }
+    }
+    return learners;
+  }
+
   function getLayout(sheet, sharedStrings) {
     const data = first(sheet, 'sheetData');
     if (!data) throw new Error('The consolidated worksheet has no grade table.');
-    const rows = new Map(children(data, 'row').map(row => [Number(row.getAttribute('r')), row]));
-    const text = cell => sheetCellText(cell, sharedStrings);
+    const rows = new Map(children(data, 'row').map(row => [Number(row.getAttribute('r')), row]).sort(([a], [b]) => a - b));
+    const text = cell => cell ? sheetCellText(cell, sharedStrings) : '';
     let header;
     for (const [number, row] of rows) {
       if (number > 40) break;
@@ -87,7 +118,8 @@
     ).map(([, col, start, lastCol, finish]) => ({ col, lastCol, start: Number(start), end: Number(finish) }));
     if (end === header.number) throw new Error('The consolidated worksheet has no rows to print.');
     end = Math.max(end, ...blocks.map(block => block.end));
-    return { header, titleStart: Math.max(1, header.number - 2), rows, data, blocks, end, text };
+    const learners = getLearners(rows, blocks, header.number, text);
+    return { header, titleStart: Math.max(1, header.number - 2), rows, data, blocks, learners, end };
   }
 
   function setColumns(doc, sheet, data, widths) {
@@ -116,9 +148,57 @@
     cols.replaceChildren(...updated, ...outside);
   }
 
+  function pageBreaks(groups, firstCapacity, continuationCapacity) {
+    const count = groups.length;
+    const heights = [0];
+    const learners = [0];
+    for (const group of groups) {
+      heights.push(heights.at(-1) + group.height);
+      learners.push(learners.at(-1) + group.learners);
+    }
+    const firstLimit = heights.findIndex(height => height > firstCapacity);
+    if (firstLimit === -1) return [];
+    if (firstLimit <= 1) throw new Error('The first learner block is too tall for the space below the report header.');
+
+    // Pack from the end to find the fewest pages. The earliest feasible start
+    // for each suffix also bounds every cut during the forward balancing pass.
+    const earliest = [count];
+    while (earliest.at(-1) >= firstLimit) {
+      const end = earliest.at(-1);
+      let start = end;
+      while (start > 0 && heights[end] - heights[start - 1] <= continuationCapacity) start--;
+      if (start === end) throw new Error('A learner or signature block is too tall to print on one page.');
+      earliest.push(start);
+    }
+    const breaks = [];
+    let start = 0;
+    let capacity = firstCapacity;
+    for (let pages = earliest.length; pages > 1; pages--) {
+      const remainingLearners = learners[count] - learners[start];
+      const target = remainingLearners / pages;
+      const latest = count - pages + 1;
+      let cut = -1;
+      let distance = Infinity;
+      for (let end = Math.max(start + 1, earliest[pages - 1]); end <= latest; end++) {
+        if (heights[end] - heights[start] > capacity) break;
+        const number = learners[end] - learners[start];
+        const score = Math.abs(number - target);
+        if (score < distance || (score === distance && cut !== -1 && heights[end] > heights[cut])) {
+          cut = end;
+          distance = score;
+        }
+      }
+      if (cut === -1) throw new Error('The learner blocks could not be fitted to the selected paper.');
+      breaks.push(groups[cut].start - 1);
+      start = cut;
+      capacity = continuationCapacity;
+    }
+    return breaks;
+  }
+
   function applyPrintLayout(doc, layout) {
     const sheet = doc.documentElement;
-    const { header, titleStart, rows, data, blocks, end, text } = layout;
+    const { header, titleStart, rows, data, blocks, learners, end } = layout;
     const subjectWidths = Array.from({ length: header.columns - 4 }, (_, index) => {
       const label = header.subjects.get(index + 3) || '';
       const longest = Math.max(...label.split(/\s+/).map(word => [...word].length));
@@ -142,16 +222,20 @@
       }
     }
     minHeight(header.row, 47);
-    const learners = blocks.filter(block => block.col === 'A' && block.lastCol === 'A');
     for (const learner of learners) {
       const row = rows.get(learner.start);
-      if (!row) continue;
-      const name = children(row, 'c').find(cell => cell.getAttribute('r') === 'A' + learner.start);
-      if (!name) continue;
-      const current = Array.from({ length: learner.end - learner.start + 1 }, (_, i) => height(learner.start + i))
-        .reduce((sum, value) => sum + value, 0);
-      const required = Math.ceil([...text(name)].length / 22) * 15 + 3;
-      if (required > current) minHeight(row, height(learner.start) + required - current);
+      const merged = blocks.find(block => block.col === 'A' && block.lastCol === 'A' && block.start === learner.start);
+      let remaining = 0;
+      for (let n = learner.start + 1; merged && n <= merged.end; n++) remaining += height(n);
+      const required = Math.ceil([...learner.name].length / 22) * 15 + 3;
+      minHeight(row, required - remaining);
+    }
+    // Freeze visible rows at the heights used by the layout, so Excel's font
+    // and wrap calculations do not silently change the page boundaries.
+    for (const [number, row] of rows) {
+      if (number > end || row.getAttribute('hidden') === '1') continue;
+      row.setAttribute('ht', height(number));
+      row.setAttribute('customHeight', '1');
     }
     let firstHeaderHeight = 0;
     let repeatedHeight = 0;
@@ -159,30 +243,37 @@
       firstHeaderHeight += height(row);
       if (row >= titleStart) repeatedHeight += height(row);
     }
-    const pageHeight = (13 - 2 * margin) * 72 / (scale / 100) - 24;
-    let capacity = pageHeight - firstHeaderHeight;
-    const footerStart = learners.reduce((last, block) => Math.max(last, block.start), 0);
+    // Keep clearance for printer-driver rounding and different printable regions.
+    const pageHeight = ((13 - 2 * margin) * 72 - 42) / (scale / 100);
     const keepTogether = new Map();
     for (const block of blocks) keepTogether.set(block.start, Math.max(keepTogether.get(block.start) || 0, block.end));
-    if (footerStart) keepTogether.set(footerStart, end);
-    const breaks = [];
-    let used = 0;
+    for (const learner of learners) keepTogether.set(learner.start, Math.max(keepTogether.get(learner.start) || 0, learner.end));
+    const lastLearner = learners.at(-1);
+    if (lastLearner) keepTogether.set(lastLearner.start, end);
+    const learnerStarts = new Set(learners.map(learner => learner.start));
+    const groups = [];
     for (let start = header.number + 1; start <= end;) {
       let stop = start;
       let groupHeight = 0;
+      let groupLearners = 0;
       for (let row = start; row <= stop; row++) {
         stop = Math.max(stop, keepTogether.get(row) || row);
         groupHeight += height(row);
+        if (learnerStarts.has(row)) groupLearners++;
       }
-      if (used && used + groupHeight > capacity) {
-        breaks.push(start - 1);
-        used = 0;
-        capacity = pageHeight - repeatedHeight;
+      if (groups.length && !groupLearners && learners.length) {
+        groups.at(-1).height += groupHeight;
+      } else {
+        groups.push({ start, height: groupHeight, learners: groupLearners });
       }
-      if (groupHeight > capacity) throw new Error('A merged learner or signature block is too tall to print on one page.');
-      used += groupHeight;
       start = stop + 1;
     }
+    if (groups.length > 1 && !groups[0].learners && learners.length) {
+      const spacer = groups.shift();
+      groups[0].start = spacer.start;
+      groups[0].height += spacer.height;
+    }
+    const breaks = pageBreaks(groups, pageHeight - firstHeaderHeight, pageHeight - repeatedHeight);
     let properties = first(sheet, 'sheetPr');
     if (!properties) {
       properties = element(doc, 'sheetPr');

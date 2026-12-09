@@ -14,7 +14,7 @@ const vendor = {};
 vm.runInNewContext(fs.readFileSync(path.join(root, 'ASSETS/vendor/xlsx.min.js'), 'utf8'), vendor);
 const { XLSX } = vendor;
 
-function fixture(count) {
+function fixture(count, { unmerged = false, tallerRows = false } = {}) {
   const book = XLSX.utils.book_new();
   const grades = [['Grade']];
   const table = [
@@ -23,13 +23,14 @@ function fixture(count) {
     ['Names', 'Quarter', 'Subject 1', 'Subject 2', 'Subject 3', 'Subject 4', 'Subject 5',
       'Subject 6', 'Subject 7', 'Subject 8', 'Subject 9', 'Total', 'Periodic Grade']
   ];
+  const heights = Array.from({ length: 10 }, () => ({ hpt: 15 }));
   const merges = [2, 5, 6, 7, 8].map(r => ({ s: { r, c: 0 }, e: { r, c: 12 } }));
   for (let i = 0; i < count; i++) {
     const row = table.length + 1;
     grades.push([{ t: 'n', v: 86, f: '80+6' }], [90]);
     for (let quarter = 0; quarter < 3; quarter++) {
       const value = [86, 90, 88][quarter];
-      table.push([quarter === 0 ? `Synthetic learner ${i + 1}` : null, [1, 2, 'F'][quarter],
+      table.push([quarter === 0 || unmerged ? `Synthetic learner ${i + 1}` : null, [1, 2, 'F'][quarter],
         ...Array.from({ length: 9 }, (_, subject) => {
           const col = String.fromCharCode(67 + subject);
           const formula = quarter === 2 ? `(${col}${row}+${col}${row + 1})/2` : `'Subject grades'!A${2 * i + quarter + 2}`;
@@ -37,12 +38,14 @@ function fixture(count) {
         }),
         { t: 'n', v: value * 9, f: `SUM(C${row + quarter}:K${row + quarter})` },
         { t: 'n', v: value, f: `L${row + quarter}/9` }]);
+      heights.push({ hpt: tallerRows && i % 5 === 0 ? 22 : 15 });
     }
-    merges.push({ s: { r: row - 1, c: 0 }, e: { r: row + 1, c: 0 } });
+    if (!unmerged) merges.push({ s: { r: row - 1, c: 0 }, e: { r: row + 1, c: 0 } });
   }
   table.push([], ['SUBMITTED TO / CHECKED BY:'], [], ['Synthetic Principal'], ['School Principal']);
   const sheet = XLSX.utils.aoa_to_sheet(table);
   sheet['!merges'] = merges;
+  sheet['!rows'] = heights;
   // A note outside the official table survives export and stays out of the print area.
   sheet.Z300 = { t: 's', v: 'Internal note' };
   sheet['!ref'] = 'A1:Z300';
@@ -105,17 +108,20 @@ const serve = http.createServer((req, res) => {
     await choose(Buffer.from('not an Excel workbook'));
     await download.click();
     await dialog.getByText(/Choose an unlocked Excel/).waitFor();
-    for (const count of [2, 34, 67]) {
-      const input = fixture(count);
+    for (const [count, format] of [[2], [21], [22], [34], [46, { unmerged: true, tallerRows: true }], [67]]) {
+      const input = fixture(count, format);
       await choose(input);
       const [file] = await Promise.all([page.waitForEvent('download'), download.click()]);
       assert.equal(file.suggestedFilename(), 'synthetic - print-ready.xlsx');
       const breaks = await assertWorkbook(input, fs.readFileSync(await file.path()));
       if (count === 2) assert.deepEqual(breaks, []);
-      if (count > 2) assert.ok(breaks.length >= 1);
       for (const boundary of breaks) assert.equal((boundary - 10) % 3, 0, 'learner block stays on one page');
+      const endpoints = [10, ...breaks, 10 + count * 3];
+      const counts = endpoints.slice(1).map((end, index) => (end - endpoints[index]) / 3);
+      assert.ok(counts.every(value => value > 1), 'no single learner pages: ' + counts.join(', '));
+      assert.ok(Math.max(...counts) - Math.min(...counts) <= 2, 'evenly distributed roster: ' + counts.join(', '));
     }
-    console.log('PASS consolidated ratings download, retry, formula and value preservation, Folio settings, and learner pagination');
+    console.log('PASS Folio download, formula preservation, and balanced pages across merged and unmerged rosters');
   } finally {
     await browser.close();
   }
