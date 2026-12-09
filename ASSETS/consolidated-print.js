@@ -122,9 +122,9 @@
     const subjectWidths = Array.from({ length: header.columns - 4 }, (_, index) => {
       const label = header.subjects.get(index + 3) || '';
       const longest = Math.max(...label.split(/\s+/).map(word => [...word].length));
-      return Math.max(6.25, Math.min(11, longest + 1.4));
+      return Math.max(6.25, Math.min(11, longest + (label.includes('&') ? 3.5 : 1.4)));
     });
-    const widths = [24, 7, ...subjectWidths, 7.5, 9];
+    const widths = [23, 7, ...subjectWidths, 8.5, 9];
     // Reserve width for Excel's font metrics and the printer's printable area.
     const estimatedWidth = widths.reduce((sum, width) => sum + (7 * width + 5) * 0.75, 0);
     const scale = Math.min(100, Math.floor(100 * (8.5 - 2 * margin) * 72 / estimatedWidth) - 2);
