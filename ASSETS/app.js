@@ -1650,6 +1650,7 @@
             ${button(`${icon("download")}<span>Bulk download completed records</span>`, "open-bulk-export", "button button-secondary")}
             ${button(`${icon("records")}<span>Open class records</span>`, "go-records", "button button-primary")}
             ${!window.CSTRMobile?.native && window.CSTROfficialSync ? button('Fill official gradesheets', 'fill-official-sheets', 'button button-secondary') : ''}
+            ${!window.CSTRMobile?.native && window.CSTRConsolidatedPrint ? button('Print consolidated ratings', 'open-consolidated-print', 'button button-secondary') : ''}
             ${button(`${icon("plus")}<span>Add class</span>`, "open-add-class", "button button-secondary")}
           </div></div>
         </div>
@@ -2697,6 +2698,53 @@
     if(section&&metadata.reviewerName){saved.reviewers||={};saved.reviewers[section.group]=pick('reviewer');}
     if(metadata.teacherTitle)state.teacher.title=metadata.teacherTitle;
     markStateDirty();
+  }
+
+  function renderConsolidatedPrintModal() {
+    document.querySelector('.modal-backdrop')?.remove();
+    const modal = document.createElement('div');
+    modal.className = 'modal-backdrop';
+    modal.innerHTML = `<section class="modal" role="dialog" aria-modal="true" aria-labelledby="consolidatedPrintTitle">
+      <div class="section-heading"><h2 id="consolidatedPrintTitle">Print consolidated ratings</h2>
+        ${button(icon('close'), 'close-modal', 'icon-button', 'aria-label="Close"')}
+      </div>
+      <p>Download the registrar’s full workbook from Google Sheets as Microsoft Excel (.xlsx), then choose it below. The site prepares a copy on your device and keeps the linked subject sheets and formulas.</p>
+      <form>
+        <label for="consolidatedWorkbook">Registrar’s Excel workbook</label>
+        <input id="consolidatedWorkbook" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required>
+        <p>In Excel, open the Consolidated Ratings tab and print the active sheet on 8.5 × 13 in (Folio) portrait paper.</p>
+        <p role="status" aria-live="polite"></p>
+        <div class="stack-actions"><button type="submit" class="button button-primary">Download print-ready Excel</button></div>
+      </form>
+    </section>`;
+    document.body.append(modal);
+    const form = modal.querySelector('form');
+    const input = form.querySelector('input');
+    const submit = form.querySelector('[type="submit"]');
+    const message = form.querySelector('[role="status"]');
+    input.focus();
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const file = input.files?.[0];
+      if (!file || input.disabled) return;
+      if (!/\.xlsx$/i.test(file.name)) {
+        message.textContent = 'Choose an Excel (.xlsx) workbook.';
+        return;
+      }
+      submit.disabled = input.disabled = true;
+      message.textContent = 'Preparing your Excel workbook…';
+      try {
+        await window.CSTRAssets.ensure('zip');
+        const blob = await window.CSTRConsolidatedPrint.build(await file.arrayBuffer());
+        if (!modal.isConnected) return;
+        await window.CSTRFiles.deliver(blob, file.name.replace(/\.xlsx$/i, '') + ' - print-ready.xlsx');
+        message.textContent = 'Excel copy prepared. Open the Consolidated Ratings tab to print.';
+      } catch (error) {
+        message.textContent = error?.message || 'The workbook could not be prepared.';
+      } finally {
+        submit.disabled = input.disabled = false;
+      }
+    });
   }
 
   function renderBulkExportModal() {
@@ -5103,6 +5151,7 @@
     }
 
     if (action === "open-bulk-export") { renderBulkExportModal(); return; }
+    if (action === "open-consolidated-print") { renderConsolidatedPrintModal(); return; }
     if (action === "download-bulk-export") { void exportBulkRecords(target); return; }
     if (action === "export-excel") renderExcelExportModal();
     if (action === "export-official") { renderOfficialExportModal(); return; }
